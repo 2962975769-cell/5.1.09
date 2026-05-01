@@ -1,19 +1,20 @@
 import random
-import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import List, Dict, Optional, Tuple
+import hashlib
+import json
 
 from config import (
     PeakPredictionConfig, RecommendationConfig,
-    ComfortConfig, ErrorMessages
+    ComfortConfig, ErrorMessages, ExceptionPolicyConfig
+)
+from exception_handler import (
+    LoggerProvider, FallbackRegistry, AIFallbackProvider,
+    GracefulDegradationManager, RetryFailedError, with_retry, with_fallback
 )
 
 
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
-logger = logging.getLogger(__name__)
+logger = LoggerProvider().get_logger(__name__)
 
 
 class AIException(Exception):
@@ -21,11 +22,99 @@ class AIException(Exception):
         super().__init__(message)
         self.message = message
         self.error_code = error_code
+    
+    @classmethod
+    def from_error(cls, error: Exception, error_code: str = "AI_ERROR") -> 'AIException':
+        return cls(str(error), error_code=error_code)
+
+
+class AICache:
+    def __init__(self, ttl_seconds: int = None):
+        self._ttl = ttl_seconds or ExceptionPolicyConfig.AI_CACHE_TTL_SECONDS
+        self._predictions_cache: Dict[str, Tuple[Any, datetime]] = {}
+        self._recommendations_cache: Dict[str, Tuple[Any, datetime]] = {}
+    
+    def _generate_key(self, prefix: str, *args, **kwargs) -> str:
+        try:
+            key_data = {
+                'prefix': prefix,
+                'args': str(args),
+                'kwargs': {k: str(v) if not isinstance(v, (int, float, str, bool, type(None))) else v 
+                           for k, v in kwargs.items()}
+            }
+            key_str = json.dumps(key_data, sort_keys=True, default=str)
+            return hashlib.md5(key_str.encode()).hexdigest()[:16]
+        except Exception as e:
+            logger.warning(f"生成缓存键失败: {str(e)}")
+            return f"{prefix}_{random.randint(0, 1000000)}"
+    
+    def _is_valid(self, cache_entry: Tuple[Any, datetime]) -> bool:
+        if not cache_entry:
+            return False
+        _, timestamp = cache_entry
+        elapsed = (datetime.now() - timestamp).total_seconds()
+        return elapsed < self._ttl
+    
+    def get_prediction(self, *args, **kwargs) -> Optional[Any]:
+        key = self._generate_key('pred', *args, **kwargs)
+        entry = self._predictions_cache.get(key)
+        if self._is_valid(entry):
+            logger.debug(f"命中预测缓存: {key}")
+            return entry[0]
+        if key in self._predictions_cache:
+            del self._predictions_cache[key]
+        return None
+    
+    def set_prediction(self, value: Any, *args, **kwargs):
+        key = self._generate_key('pred', *args, **kwargs)
+        self._predictions_cache[key] = (value, datetime.now())
+        logger.debug(f"缓存预测结果: {key}")
+    
+    def get_recommendation(self, *args, **kwargs) -> Optional[Any]:
+        key = self._generate_key('rec', *args, **kwargs)
+        entry = self._recommendations_cache.get(key)
+        if self._is_valid(entry):
+            logger.debug(f"命中推荐缓存: {key}")
+            return entry[0]
+        if key in self._recommendations_cache:
+            del self._recommendations_cache[key]
+        return None
+    
+    def set_recommendation(self, value: Any, *args, **kwargs):
+        key = self._generate_key('rec', *args, **kwargs)
+        self._recommendations_cache[key] = (value, datetime.now())
+        logger.debug(f"缓存推荐结果: {key}")
+    
+    def clear_expired(self):
+        expired_keys = []
+        for key, entry in self._predictions_cache.items():
+            if not self._is_valid(entry):
+                expired_keys.append(key)
+        for key in expired_keys:
+            del self._predictions_cache[key]
+        
+        expired_keys = []
+        for key, entry in self._recommendations_cache.items():
+            if not self._is_valid(entry):
+                expired_keys.append(key)
+        for key in expired_keys:
+            del self._recommendations_cache[key]
+        
+        logger.debug(f"清理了 {len(expired_keys)} 个过期缓存项")
+    
+    def clear_all(self):
+        self._predictions_cache.clear()
+        self._recommendations_cache.clear()
+        logger.info("AI缓存已全部清除")
 
 
 class PeakPredictor:
-    def __init__(self):
+    def __init__(self, cache: Optional[AICache] = None, fallback_provider: Optional[AIFallbackProvider] = None):
         try:
+            self._cache = cache or AICache()
+            self._fallback_provider = fallback_provider or FallbackRegistry.get_or_create(
+                'ai', AIFallbackProvider
+            )
             self.hourly_pattern = self._generate_hourly_pattern()
             self.daily_pattern = dict(PeakPredictionConfig.DAILY_FACTORS)
             logger.info("高峰预测器初始化完成")
@@ -44,9 +133,24 @@ class PeakPredictor:
             default_pattern = {hour: 0.5 for hour in range(24)}
             return default_pattern
 
+    @with_retry(
+        max_attempts=2,
+        delay_ms=100,
+        backoff_multiplier=1.5,
+        exceptions=(AIException, RetryFailedError)
+    )
+    @with_fallback(
+        fallback_provider_name='ai',
+        fallback_operation='predict_peak_hours',
+        exceptions=(AIException, ValueError)
+    )
     def predict_peak_hours(self, target_date: datetime.date = None,
                            lookback_days: int = 30) -> List[Dict]:
         try:
+            cached = self._cache.get_prediction(target_date, lookback_days)
+            if cached is not None:
+                return cached
+            
             if target_date is None:
                 target_date = datetime.now().date()
             
@@ -88,6 +192,9 @@ class PeakPredictor:
                         'is_peak': False,
                         'intensity': 'low'
                     })
+            
+            self._cache.set_prediction(predictions, target_date, lookback_days)
+            self._fallback_provider.cache_prediction('predict_peak_hours', predictions)
             
             return predictions
             
@@ -152,9 +259,18 @@ class PeakPredictor:
 
 
 class WorkstationRecommender:
-    def __init__(self):
+    def __init__(self, 
+                 peak_predictor: Optional[PeakPredictor] = None,
+                 cache: Optional[AICache] = None,
+                 fallback_provider: Optional[AIFallbackProvider] = None):
         try:
-            self.peak_predictor = PeakPredictor()
+            self._peak_predictor = peak_predictor or PeakPredictor()
+            self._cache = cache or AICache()
+            self._fallback_provider = fallback_provider or FallbackRegistry.get_or_create(
+                'ai', AIFallbackProvider
+            )
+            self._consecutive_errors = 0
+            self._max_consecutive_errors = 3
             logger.info("工位推荐器初始化完成")
         except AIException:
             raise
@@ -165,6 +281,17 @@ class WorkstationRecommender:
                 error_code="AI_REC_INIT_ERROR"
             )
 
+    @with_retry(
+        max_attempts=2,
+        delay_ms=100,
+        backoff_multiplier=1.5,
+        exceptions=(AIException, RetryFailedError)
+    )
+    @with_fallback(
+        fallback_provider_name='ai',
+        fallback_operation='recommend_workstations',
+        exceptions=(AIException, ValueError)
+    )
     def recommend_workstations(self, 
                                 available_workstations: List[Dict],
                                 environment_data: Dict[int, Dict],
@@ -173,6 +300,14 @@ class WorkstationRecommender:
         try:
             if target_time is None:
                 target_time = datetime.now()
+            
+            cached = self._cache.get_recommendation(
+                [ws.get('id') for ws in available_workstations],
+                user_preferences,
+                target_time
+            )
+            if cached is not None:
+                return cached
             
             if user_preferences is None:
                 user_preferences = {
@@ -237,13 +372,39 @@ class WorkstationRecommender:
             
             scored_workstations.sort(key=lambda x: x['scores']['final'], reverse=True)
             
+            self._cache.set_recommendation(
+                scored_workstations,
+                [ws.get('id') for ws in available_workstations],
+                user_preferences,
+                target_time
+            )
+            
+            self._fallback_provider.cache_prediction(
+                'recommend_workstations',
+                scored_workstations
+            )
+            
+            self._consecutive_errors = 0
+            
             logger.info(f"完成 {len(scored_workstations)} 个工位的推荐评分")
             return scored_workstations
             
         except ValueError as e:
+            self._consecutive_errors += 1
+            if self._consecutive_errors >= self._max_consecutive_errors:
+                GracefulDegradationManager.degrade_feature(
+                    'ai_recommendation',
+                    f"连续 {self._consecutive_errors} 次推荐失败"
+                )
             logger.error(f"推荐参数错误: {str(e)}")
             raise AIException(str(e), error_code="AI_REC_INVALID_PARAM")
         except Exception as e:
+            self._consecutive_errors += 1
+            if self._consecutive_errors >= self._max_consecutive_errors:
+                GracefulDegradationManager.degrade_feature(
+                    'ai_recommendation',
+                    f"连续 {self._consecutive_errors} 次推荐失败"
+                )
             logger.error(f"工位推荐失败: {str(e)}", exc_info=True)
             raise AIException(
                 ErrorMessages.AI_PREDICTION_ERROR.format(error=str(e)),

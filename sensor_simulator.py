@@ -1,5 +1,4 @@
 import random
-import logging
 from datetime import datetime
 from typing import Dict, Optional, List
 
@@ -7,15 +6,16 @@ from PyQt5.QtCore import QThread, pyqtSignal
 
 from config import (
     SensorConfig, ComfortConfig, PeakPredictionConfig,
-    ErrorMessages, clamp_value
+    ErrorMessages, clamp_value, ExceptionPolicyConfig
+)
+from exception_handler import (
+    LoggerProvider, FallbackRegistry, SensorFallbackProvider,
+    with_retry, with_fallback, GracefulDegradationManager,
+    RetryFailedError
 )
 
 
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
-logger = logging.getLogger(__name__)
+logger = LoggerProvider().get_logger(__name__)
 
 
 class SensorException(Exception):
@@ -23,12 +23,22 @@ class SensorException(Exception):
         super().__init__(message)
         self.message = message
         self.error_code = error_code
+    
+    @classmethod
+    def from_error(cls, error: Exception, error_code: str = "SENSOR_ERROR") -> 'SensorException':
+        return cls(str(error), error_code=error_code)
 
 
 class EnvironmentSimulator:
-    def __init__(self, max_workstation_id: int = 18):
+    _circuit_breaker_name = "sensor_simulator"
+    
+    def __init__(self, max_workstation_id: int = 18, fallback_provider: Optional[SensorFallbackProvider] = None):
         self.base_values = dict(SensorConfig.BASE_VALUES)
         self.max_workstation_id = max_workstation_id
+        
+        self._fallback_provider = fallback_provider or FallbackRegistry.get_or_create(
+            'sensor', SensorFallbackProvider
+        )
         
         self.variations = {
             'temperature': {},
@@ -38,7 +48,7 @@ class EnvironmentSimulator:
         }
         
         self._init_variations()
-        
+    
     def _init_variations(self):
         try:
             for i in range(1, self.max_workstation_id + 1):
@@ -148,6 +158,17 @@ class EnvironmentSimulator:
             logger.error(f"计算亮度时间因子失败: {str(e)}")
             return 1.0
     
+    @with_retry(
+        max_attempts=ExceptionPolicyConfig.SENSOR_RETRY_MAX_ATTEMPTS,
+        delay_ms=ExceptionPolicyConfig.SENSOR_RETRY_DELAY_MS,
+        backoff_multiplier=1.5,
+        exceptions=(SensorException, RetryFailedError)
+    )
+    @with_fallback(
+        fallback_provider_name='sensor',
+        fallback_operation='get_fallback',
+        exceptions=(SensorException, ValueError)
+    )
     def get_environment_data(self, workstation_id: int) -> Dict:
         try:
             if workstation_id <= 0:
@@ -203,7 +224,7 @@ class EnvironmentSimulator:
                 *SensorConfig.VALUE_LIMITS['brightness']
             )
             
-            return {
+            result = {
                 'workstation_id': workstation_id,
                 'temperature': round(temperature, 1),
                 'humidity': round(humidity, 1),
@@ -211,6 +232,10 @@ class EnvironmentSimulator:
                 'brightness': round(brightness, 1),
                 'timestamp': datetime.now()
             }
+            
+            self._fallback_provider.update_last_valid(workstation_id, result)
+            
+            return result
             
         except ValueError as e:
             logger.error(f"获取工位 {workstation_id} 环境数据失败: {str(e)}")
@@ -323,21 +348,28 @@ class EnvironmentSimulator:
 class SensorUpdateThread(QThread):
     data_updated = pyqtSignal(dict)
     error_occurred = pyqtSignal(str)
+    degradation_notice = pyqtSignal(str)
     
     def __init__(self, simulator: EnvironmentSimulator, workstation_ids: List[int], 
-                 update_interval: int = None):
+                 update_interval: int = None, fallback_provider: Optional[SensorFallbackProvider] = None):
         super().__init__()
         self.simulator = simulator
         self.workstation_ids = workstation_ids
         self.update_interval = update_interval if update_interval else SensorConfig.UPDATE_INTERVAL_MS
         self._is_running = True
-        
+        self._fallback_provider = fallback_provider or FallbackRegistry.get_or_create(
+            'sensor', SensorFallbackProvider
+        )
+        self._consecutive_errors = 0
+        self._max_consecutive_errors = 5
+    
     def run(self):
         logger.info(f"传感器更新线程已启动，更新间隔: {self.update_interval}ms")
         
         while self._is_running:
             try:
                 all_data = {}
+                errors_count = 0
                 
                 for ws_id in self.workstation_ids:
                     try:
@@ -347,10 +379,36 @@ class SensorUpdateThread(QThread):
                         all_data[ws_id] = env_data
                     except SensorException as e:
                         logger.warning(f"获取工位 {ws_id} 传感器数据失败: {e.message}")
+                        errors_count += 1
+                        
+                        fallback_data = self._fallback_provider.get_fallback(ws_id)
+                        if fallback_data:
+                            fallback_data['comfort_score'] = self.simulator.calculate_comfort_score(fallback_data)
+                            fallback_data['is_fallback'] = True
+                            all_data[ws_id] = fallback_data
+                            logger.warning(f"使用降级数据替代工位 {ws_id}")
+                        
                         continue
                     except Exception as e:
                         logger.error(f"获取工位 {ws_id} 传感器数据发生未知错误: {str(e)}", exc_info=True)
+                        errors_count += 1
                         continue
+                
+                if errors_count > 0:
+                    self._consecutive_errors += 1
+                    if self._consecutive_errors >= self._max_consecutive_errors:
+                        logger.warning(f"连续 {self._consecutive_errors} 次传感器读取失败，启用降级模式")
+                        GracefulDegradationManager.degrade_feature(
+                            'sensor_reading',
+                            f"连续 {self._consecutive_errors} 次读取失败"
+                        )
+                        self.degradation_notice.emit("传感器读取不稳定，已启用降级模式")
+                else:
+                    if self._consecutive_errors > 0:
+                        self._consecutive_errors = 0
+                        if GracefulDegradationManager.is_degraded('sensor_reading'):
+                            GracefulDegradationManager.restore_feature('sensor_reading')
+                            logger.info("传感器读取恢复正常")
                 
                 if all_data:
                     self.data_updated.emit(all_data)

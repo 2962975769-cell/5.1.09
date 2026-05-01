@@ -1,18 +1,18 @@
 import sqlite3
-import logging
 import os
 from datetime import datetime, timedelta
 from typing import List, Dict, Optional, Tuple
 from contextlib import contextmanager
 
-from config import DatabaseConfig, SampleDataConfig, ErrorMessages, clamp_value
-
-
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+from config import DatabaseConfig, SampleDataConfig, ErrorMessages, clamp_value, ExceptionPolicyConfig
+from exception_handler import (
+    with_retry, with_fallback, CircuitBreakerRegistry, FallbackRegistry,
+    DatabaseFallbackProvider, GracefulDegradationManager, LoggerProvider,
+    RetryFailedError, CircuitBreakerOpenError
 )
-logger = logging.getLogger(__name__)
+
+
+logger = LoggerProvider().get_logger(__name__)
 
 
 class DatabaseException(Exception):
@@ -20,13 +20,31 @@ class DatabaseException(Exception):
         super().__init__(message)
         self.message = message
         self.error_code = error_code
+    
+    @classmethod
+    def from_error(cls, error: Exception, operation: str = "", error_code: str = "DB_ERROR") -> 'DatabaseException':
+        message = ErrorMessages.GENERAL_ERROR.format(error=str(error))
+        if operation:
+            message = f"{operation} failed: {str(error)}"
+        return cls(message, error_code=error_code)
 
 
 class DatabaseManager:
+    _circuit_breaker_name = "database_main"
+    _retry_config = {
+        'max_attempts': ExceptionPolicyConfig.DB_RETRY_MAX_ATTEMPTS,
+        'delay_ms': ExceptionPolicyConfig.DB_RETRY_DELAY_MS,
+        'backoff_multiplier': ExceptionPolicyConfig.DB_RETRY_BACKOFF_MULTIPLIER
+    }
+    
     def __init__(self, db_path: str = None):
         if db_path is None:
             db_path = DatabaseConfig.get_db_path()
         self.db_path = db_path
+        self._circuit_breaker = CircuitBreakerRegistry.get(self._circuit_breaker_name)
+        self._fallback_provider: DatabaseFallbackProvider = FallbackRegistry.get_or_create(
+            'database', DatabaseFallbackProvider
+        )
         self._init_database()
     
     @contextmanager
@@ -105,6 +123,8 @@ class DatabaseManager:
                 if user_count == 0:
                     self._init_sample_users(cursor)
                     logger.info("已初始化用户样本数据")
+                
+                self._prime_cache()
             
         except DatabaseException as e:
             logger.error(f"数据库初始化失败: {e.message}", exc_info=True)
@@ -115,6 +135,15 @@ class DatabaseManager:
                 ErrorMessages.DB_CONNECTION_ERROR.format(error=str(e)),
                 error_code="DB_INIT_ERROR"
             )
+    
+    def _prime_cache(self):
+        try:
+            workstations = self._get_all_workstations_unsafe()
+            users = self._get_all_users_unsafe()
+            self._fallback_provider.update_cache(workstations, users)
+            logger.debug("Database fallback cache primed")
+        except Exception as e:
+            logger.warning(f"Failed to prime database cache: {str(e)}")
     
     def _init_sample_workstations(self, cursor):
         try:
@@ -144,11 +173,33 @@ class DatabaseManager:
                 error_code="DB_INIT_USER_ERROR"
             )
     
+    def _get_all_workstations_unsafe(self) -> List[Dict]:
+        with self.get_cursor() as cursor:
+            cursor.execute('SELECT * FROM workstations ORDER BY floor, name')
+            return [dict(row) for row in cursor.fetchall()]
+    
+    def _get_all_users_unsafe(self) -> List[Dict]:
+        with self.get_cursor() as cursor:
+            cursor.execute('SELECT * FROM users ORDER BY name')
+            return [dict(row) for row in cursor.fetchall()]
+    
+    @with_retry(
+        max_attempts=_retry_config['max_attempts'],
+        delay_ms=_retry_config['delay_ms'],
+        backoff_multiplier=_retry_config['backoff_multiplier'],
+        exceptions=(DatabaseException, sqlite3.Error, RetryFailedError),
+        circuit_breaker_name=_circuit_breaker_name
+    )
+    @with_fallback(
+        fallback_provider_name='database',
+        fallback_operation='get_all_workstations',
+        exceptions=(DatabaseException, sqlite3.Error, CircuitBreakerOpenError)
+    )
     def get_all_workstations(self) -> List[Dict]:
         try:
-            with self.get_cursor() as cursor:
-                cursor.execute('SELECT * FROM workstations ORDER BY floor, name')
-                return [dict(row) for row in cursor.fetchall()]
+            result = self._get_all_workstations_unsafe()
+            self._fallback_provider.update_cache(result, self._fallback_provider._cached_users or [])
+            return result
         except DatabaseException:
             raise
         except Exception as e:
@@ -158,6 +209,18 @@ class DatabaseManager:
                 error_code="WS_GET_ALL_ERROR"
             )
     
+    @with_retry(
+        max_attempts=2,
+        delay_ms=200,
+        backoff_multiplier=1.5,
+        exceptions=(DatabaseException, sqlite3.Error),
+        circuit_breaker_name=_circuit_breaker_name
+    )
+    @with_fallback(
+        fallback_provider_name='database',
+        fallback_operation='get_workstation_by_id',
+        exceptions=(DatabaseException, sqlite3.Error, CircuitBreakerOpenError)
+    )
     def get_workstation_by_id(self, ws_id: int) -> Optional[Dict]:
         try:
             if ws_id <= 0:
@@ -176,6 +239,13 @@ class DatabaseManager:
                 error_code="WS_GET_ERROR"
             )
     
+    @with_retry(
+        max_attempts=2,
+        delay_ms=200,
+        backoff_multiplier=1.5,
+        exceptions=(DatabaseException, sqlite3.Error),
+        circuit_breaker_name=_circuit_breaker_name
+    )
     def get_workstation_by_name(self, name: str) -> Optional[Dict]:
         try:
             if not name or not name.strip():
@@ -194,6 +264,13 @@ class DatabaseManager:
                 error_code="WS_GET_ERROR"
             )
     
+    @with_retry(
+        max_attempts=3,
+        delay_ms=300,
+        backoff_multiplier=2.0,
+        exceptions=(DatabaseException, sqlite3.Error),
+        circuit_breaker_name=_circuit_breaker_name
+    )
     def update_workstation_status(self, ws_id: int, is_available: bool):
         try:
             if ws_id <= 0:
@@ -224,11 +301,26 @@ class DatabaseManager:
                 error_code="WS_UPDATE_ERROR"
             )
     
+    @with_retry(
+        max_attempts=_retry_config['max_attempts'],
+        delay_ms=_retry_config['delay_ms'],
+        backoff_multiplier=_retry_config['backoff_multiplier'],
+        exceptions=(DatabaseException, sqlite3.Error),
+        circuit_breaker_name=_circuit_breaker_name
+    )
+    @with_fallback(
+        fallback_provider_name='database',
+        fallback_operation='get_all_users',
+        exceptions=(DatabaseException, sqlite3.Error, CircuitBreakerOpenError)
+    )
     def get_all_users(self) -> List[Dict]:
         try:
-            with self.get_cursor() as cursor:
-                cursor.execute('SELECT * FROM users ORDER BY name')
-                return [dict(row) for row in cursor.fetchall()]
+            result = self._get_all_users_unsafe()
+            self._fallback_provider.update_cache(
+                self._fallback_provider._cached_workstations or [],
+                result
+            )
+            return result
         except DatabaseException:
             raise
         except Exception as e:
@@ -238,6 +330,13 @@ class DatabaseManager:
                 error_code="USER_GET_ALL_ERROR"
             )
     
+    @with_retry(
+        max_attempts=2,
+        delay_ms=200,
+        backoff_multiplier=1.5,
+        exceptions=(DatabaseException, sqlite3.Error),
+        circuit_breaker_name=_circuit_breaker_name
+    )
     def get_user_by_id(self, user_id: int) -> Optional[Dict]:
         try:
             if user_id <= 0:
@@ -256,6 +355,13 @@ class DatabaseManager:
                 error_code="USER_GET_ERROR"
             )
     
+    @with_retry(
+        max_attempts=2,
+        delay_ms=200,
+        backoff_multiplier=1.5,
+        exceptions=(DatabaseException, sqlite3.Error),
+        circuit_breaker_name=_circuit_breaker_name
+    )
     def get_user_by_username(self, username: str) -> Optional[Dict]:
         try:
             if not username or not username.strip():
@@ -274,6 +380,13 @@ class DatabaseManager:
                 error_code="USER_GET_ERROR"
             )
     
+    @with_retry(
+        max_attempts=3,
+        delay_ms=300,
+        backoff_multiplier=2.0,
+        exceptions=(DatabaseException, sqlite3.IntegrityError),
+        circuit_breaker_name=_circuit_breaker_name
+    )
     def create_reservation(self, workstation_id: int, user_id: int,
                             start_time: datetime, end_time: datetime) -> int:
         try:
@@ -309,6 +422,13 @@ class DatabaseManager:
                 error_code="RES_CREATE_ERROR"
             )
     
+    @with_retry(
+        max_attempts=3,
+        delay_ms=300,
+        backoff_multiplier=2.0,
+        exceptions=(DatabaseException, sqlite3.Error),
+        circuit_breaker_name=_circuit_breaker_name
+    )
     def cancel_reservation(self, reservation_id: int):
         try:
             if reservation_id <= 0:
@@ -346,6 +466,13 @@ class DatabaseManager:
                 error_code="RES_CANCEL_ERROR"
             )
     
+    @with_retry(
+        max_attempts=2,
+        delay_ms=200,
+        backoff_multiplier=1.5,
+        exceptions=(DatabaseException, sqlite3.Error),
+        circuit_breaker_name=_circuit_breaker_name
+    )
     def get_active_reservations(self) -> List[Dict]:
         try:
             with self.get_cursor() as cursor:
@@ -368,6 +495,13 @@ class DatabaseManager:
                 error_code="RES_GET_ACTIVE_ERROR"
             )
     
+    @with_retry(
+        max_attempts=2,
+        delay_ms=200,
+        backoff_multiplier=1.5,
+        exceptions=(DatabaseException, sqlite3.Error),
+        circuit_breaker_name=_circuit_breaker_name
+    )
     def get_reservation_by_workstation(self, ws_id: int) -> Optional[Dict]:
         try:
             if ws_id <= 0:
@@ -395,6 +529,13 @@ class DatabaseManager:
                 error_code="RES_GET_BY_WS_ERROR"
             )
     
+    @with_retry(
+        max_attempts=2,
+        delay_ms=200,
+        backoff_multiplier=1.5,
+        exceptions=(DatabaseException, sqlite3.Error),
+        circuit_breaker_name=_circuit_breaker_name
+    )
     def add_environment_data(self, workstation_id: int, temperature: float,
                               humidity: float, noise_level: float = 0, brightness: float = 0):
         try:
@@ -418,6 +559,13 @@ class DatabaseManager:
                 error_code="ENV_ADD_ERROR"
             )
     
+    @with_retry(
+        max_attempts=2,
+        delay_ms=200,
+        backoff_multiplier=1.5,
+        exceptions=(DatabaseException, sqlite3.Error),
+        circuit_breaker_name=_circuit_breaker_name
+    )
     def get_latest_environment_data(self, workstation_id: int) -> Optional[Dict]:
         try:
             if workstation_id <= 0:
@@ -441,6 +589,13 @@ class DatabaseManager:
                 error_code="ENV_GET_ERROR"
             )
     
+    @with_retry(
+        max_attempts=2,
+        delay_ms=200,
+        backoff_multiplier=1.5,
+        exceptions=(DatabaseException, sqlite3.Error),
+        circuit_breaker_name=_circuit_breaker_name
+    )
     def get_environment_history(self, workstation_id: int, hours: int = 24) -> List[Dict]:
         try:
             if workstation_id <= 0:
@@ -465,6 +620,13 @@ class DatabaseManager:
                 error_code="ENV_GET_HISTORY_ERROR"
             )
     
+    @with_retry(
+        max_attempts=2,
+        delay_ms=200,
+        backoff_multiplier=1.5,
+        exceptions=(DatabaseException, sqlite3.Error),
+        circuit_breaker_name=_circuit_breaker_name
+    )
     def add_usage_history(self, workstation_id: int, user_id: int,
                           date: datetime.date, hour: int, duration_minutes: int):
         try:
@@ -490,6 +652,13 @@ class DatabaseManager:
                 error_code="HISTORY_ADD_ERROR"
             )
     
+    @with_retry(
+        max_attempts=2,
+        delay_ms=200,
+        backoff_multiplier=1.5,
+        exceptions=(DatabaseException, sqlite3.Error),
+        circuit_breaker_name=_circuit_breaker_name
+    )
     def get_usage_statistics(self, days: int = 30) -> Dict:
         try:
             if days <= 0:
@@ -539,3 +708,10 @@ class DatabaseManager:
                 ErrorMessages.DB_QUERY_ERROR.format(error=str(e)),
                 error_code="STATS_GET_ERROR"
             )
+    
+    def is_circuit_open(self) -> bool:
+        return self._circuit_breaker.get_state().value == "open"
+    
+    def reset_circuit(self):
+        self._circuit_breaker.reset()
+        logger.info("Database circuit breaker manually reset")

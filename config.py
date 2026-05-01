@@ -377,5 +377,67 @@ class ErrorMessages:
     GENERAL_ERROR = "操作失败: {error}"
 
 
+class ExceptionPolicyConfig:
+    DB_RETRY_MAX_ATTEMPTS = 3
+    DB_RETRY_DELAY_MS = 500
+    DB_RETRY_BACKOFF_MULTIPLIER = 2
+    
+    SENSOR_RETRY_MAX_ATTEMPTS = 2
+    SENSOR_RETRY_DELAY_MS = 1000
+    
+    AI_FALLBACK_ENABLED = True
+    AI_CACHE_TTL_SECONDS = 300
+    
+    UI_FALLBACK_COLOR = (128, 128, 128)
+    UI_FALLBACK_TEXT = "加载中..."
+    
+    CIRCUIT_BREAKER_FAILURE_THRESHOLD = 5
+    CIRCUIT_BREAKER_RESET_TIMEOUT_MS = 30000
+
+
+class UILayoutConfig:
+    WORKSTATION_WIDGET_PADDING = 5
+    WORKSTATION_INFO_OFFSET_Y = 20
+    WORKSTATION_BORDER_WIDTH = 2
+    WORKSTATION_BORDER_RADIUS = 8
+    
+    LEGEND_COLOR_LABEL_SIZE = (20, 20)
+    LEGEND_SPACING = 20
+    
+    DIALOG_MIN_WIDTH = 400
+    
+    TABLE_HEADER_HEIGHT = 30
+    TABLE_ROW_HEIGHT = 28
+    
+    GROUP_BOX_TITLE_OFFSET_X = 10
+    GROUP_BOX_TITLE_PADDING = 5
+    
+    FONT_SIZE_TITLE = 18
+    FONT_SIZE_SUBTITLE = 12
+    FONT_SIZE_NORMAL = 10
+    FONT_SIZE_SMALL = 7
+    
+    SPACING_HORIZONTAL = 5
+    SPACING_VERTICAL = 5
+    
+    ENV_PANEL_MIN_WIDTH = 280
+    MAIN_SPLITTER_LEFT_RATIO = 700
+    MAIN_SPLITTER_RIGHT_RATIO = 300
+    
+    TITLE_FONT_SIZE = 18
+    STATUS_INDICATOR_SIZE = 10
+
+
+class LoggingConfig:
+    LOG_LEVEL = 'INFO'
+    LOG_FORMAT = '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+    LOG_DATE_FORMAT = '%Y-%m-%d %H:%M:%S'
+
+
+class DependencyInjectionConfig:
+    USE_CONSTRUCTOR_INJECTION = True
+    ALLOW_OPTIONAL_DEPENDENCIES = True
+
+
 def clamp_value(value: float, min_val: float, max_val: float) -> float:
     return max(min_val, min(max_val, value))

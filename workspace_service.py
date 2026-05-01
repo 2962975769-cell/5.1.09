@@ -1,15 +1,12 @@
-import logging
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Tuple, Any
 from abc import ABC, abstractmethod
 
 from config import ErrorMessages, SensorConfig
+from exception_handler import LoggerProvider, GracefulDegradationManager
 
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
-logger = logging.getLogger(__name__)
+
+logger = LoggerProvider().get_logger(__name__)
 
 
 class ServiceResult:
@@ -155,13 +152,28 @@ class IAIRecommendationService(ABC):
 
 class WorkstationService(IWorkstationService):
     def __init__(self, db_manager):
-        self.db = db_manager
-        
+        if db_manager is None:
+            raise ValueError("db_manager cannot be None")
+        self._db = db_manager
+        self._consecutive_errors = 0
+        self._max_errors = 5
+    
+    @property
+    def db(self):
+        return self._db
+    
     def get_all_workstations(self) -> ServiceResult:
         try:
-            workstations = self.db.get_all_workstations()
+            workstations = self._db.get_all_workstations()
+            self._consecutive_errors = 0
             return ServiceResult.success(data=workstations)
         except Exception as e:
+            self._consecutive_errors += 1
+            if self._consecutive_errors >= self._max_errors:
+                GracefulDegradationManager.degrade_feature(
+                    'workstation_service',
+                    f"连续 {self._consecutive_errors} 次获取工位失败"
+                )
             logger.error(f"获取所有工位失败: {str(e)}", exc_info=True)
             return ServiceResult.failure(
                 message=ErrorMessages.DB_QUERY_ERROR.format(error=str(e)),
@@ -175,14 +187,16 @@ class WorkstationService(IWorkstationService):
                     message=ErrorMessages.WORKSTATION_NOT_FOUND,
                     error_code="WS_INVALID_ID"
                 )
-            workstation = self.db.get_workstation_by_id(ws_id)
+            workstation = self._db.get_workstation_by_id(ws_id)
             if workstation is None:
                 return ServiceResult.failure(
                     message=ErrorMessages.WORKSTATION_NOT_FOUND,
                     error_code="WS_NOT_FOUND"
                 )
+            self._consecutive_errors = 0
             return ServiceResult.success(data=workstation)
         except Exception as e:
+            self._consecutive_errors += 1
             logger.error(f"获取工位 {ws_id} 失败: {str(e)}", exc_info=True)
             return ServiceResult.failure(
                 message=ErrorMessages.DB_QUERY_ERROR.format(error=str(e)),
@@ -196,7 +210,7 @@ class WorkstationService(IWorkstationService):
                     message="工位名称不能为空",
                     error_code="WS_INVALID_NAME"
                 )
-            workstation = self.db.get_workstation_by_name(name.strip())
+            workstation = self._db.get_workstation_by_name(name.strip())
             if workstation is None:
                 return ServiceResult.failure(
                     message=ErrorMessages.WORKSTATION_NOT_FOUND,
@@ -230,7 +244,7 @@ class WorkstationService(IWorkstationService):
             if not ws_result:
                 return ws_result
             
-            self.db.update_workstation_status(ws_id, is_available)
+            self._db.update_workstation_status(ws_id, is_available)
             logger.info(f"工位 {ws_id} 可用性已更新为: {is_available}")
             return ServiceResult.success(message=f"工位状态已更新")
         except Exception as e:
@@ -249,7 +263,7 @@ class WorkstationService(IWorkstationService):
             if check_time is None:
                 check_time = datetime.now()
             
-            reservation = self.db.get_reservation_by_workstation(ws_id)
+            reservation = self._db.get_reservation_by_workstation(ws_id)
             is_available = reservation is None
             
             return ServiceResult.success(data=is_available)
@@ -271,7 +285,7 @@ class WorkstationService(IWorkstationService):
             available = 0
             
             for ws in workstations:
-                reservation = self.db.get_reservation_by_workstation(ws['id'])
+                reservation = self._db.get_reservation_by_workstation(ws['id'])
                 if reservation is None:
                     available += 1
             
@@ -289,10 +303,22 @@ class WorkstationService(IWorkstationService):
 
 
 class ReservationService(IReservationService):
-    def __init__(self, db_manager, workstation_service: WorkstationService):
-        self.db = db_manager
-        self.ws_service = workstation_service
-        
+    def __init__(self, db_manager, workstation_service: IWorkstationService):
+        if db_manager is None:
+            raise ValueError("db_manager cannot be None")
+        if workstation_service is None:
+            raise ValueError("workstation_service cannot be None")
+        self._db = db_manager
+        self._ws_service = workstation_service
+    
+    @property
+    def db(self):
+        return self._db
+    
+    @property
+    def ws_service(self) -> IWorkstationService:
+        return self._ws_service
+    
     def validate_reservation_time(self, start_time: datetime, end_time: datetime) -> Tuple[bool, str]:
         try:
             if not isinstance(start_time, datetime) or not isinstance(end_time, datetime):
@@ -326,11 +352,11 @@ class ReservationService(IReservationService):
                     error_code="RES_INVALID_TIME"
                 )
             
-            ws_result = self.ws_service.get_workstation_by_id(workstation_id)
+            ws_result = self._ws_service.get_workstation_by_id(workstation_id)
             if not ws_result:
                 return ws_result
             
-            avail_result = self.ws_service.is_workstation_available(workstation_id, start_time)
+            avail_result = self._ws_service.is_workstation_available(workstation_id, start_time)
             if not avail_result:
                 return avail_result
             
@@ -346,11 +372,11 @@ class ReservationService(IReservationService):
                     error_code="RES_INVALID_USER"
                 )
             
-            reservation_id = self.db.create_reservation(
+            reservation_id = self._db.create_reservation(
                 workstation_id, user_id, start_time, end_time
             )
             
-            self.ws_service.update_workstation_availability(workstation_id, False)
+            self._ws_service.update_workstation_availability(workstation_id, False)
             
             logger.info(f"创建预约成功: 工位={workstation_id}, 用户={user_id}, 预约ID={reservation_id}")
             
@@ -381,10 +407,10 @@ class ReservationService(IReservationService):
             reservation = res_result.data
             workstation_id = reservation.get('workstation_id')
             
-            self.db.cancel_reservation(reservation_id)
+            self._db.cancel_reservation(reservation_id)
             
             if workstation_id:
-                self.ws_service.update_workstation_availability(workstation_id, True)
+                self._ws_service.update_workstation_availability(workstation_id, True)
             
             logger.info(f"取消预约成功: 预约ID={reservation_id}")
             
@@ -399,7 +425,7 @@ class ReservationService(IReservationService):
     
     def get_active_reservations(self) -> ServiceResult:
         try:
-            reservations = self.db.get_active_reservations()
+            reservations = self._db.get_active_reservations()
             return ServiceResult.success(data=reservations)
         except Exception as e:
             logger.error(f"获取活跃预约失败: {str(e)}", exc_info=True)
@@ -410,11 +436,11 @@ class ReservationService(IReservationService):
     
     def get_reservation_by_workstation(self, ws_id: int) -> ServiceResult:
         try:
-            ws_result = self.ws_service.get_workstation_by_id(ws_id)
+            ws_result = self._ws_service.get_workstation_by_id(ws_id)
             if not ws_result:
                 return ws_result
             
-            reservation = self.db.get_reservation_by_workstation(ws_id)
+            reservation = self._db.get_reservation_by_workstation(ws_id)
             return ServiceResult.success(data=reservation)
         except Exception as e:
             logger.error(f"获取工位 {ws_id} 的预约失败: {str(e)}", exc_info=True)
@@ -453,11 +479,17 @@ class ReservationService(IReservationService):
 
 class UserService(IUserService):
     def __init__(self, db_manager):
-        self.db = db_manager
-        
+        if db_manager is None:
+            raise ValueError("db_manager cannot be None")
+        self._db = db_manager
+    
+    @property
+    def db(self):
+        return self._db
+    
     def get_all_users(self) -> ServiceResult:
         try:
-            users = self.db.get_all_users()
+            users = self._db.get_all_users()
             return ServiceResult.success(data=users)
         except Exception as e:
             logger.error(f"获取所有用户失败: {str(e)}", exc_info=True)
@@ -473,7 +505,7 @@ class UserService(IUserService):
                     message=ErrorMessages.USER_NOT_FOUND,
                     error_code="USER_INVALID_ID"
                 )
-            user = self.db.get_user_by_id(user_id)
+            user = self._db.get_user_by_id(user_id)
             if user is None:
                 return ServiceResult.failure(
                     message=ErrorMessages.USER_NOT_FOUND,
@@ -494,7 +526,7 @@ class UserService(IUserService):
                     message="用户名不能为空",
                     error_code="USER_INVALID_USERNAME"
                 )
-            user = self.db.get_user_by_username(username.strip())
+            user = self._db.get_user_by_username(username.strip())
             if user is None:
                 return ServiceResult.failure(
                     message=ErrorMessages.USER_NOT_FOUND,
@@ -511,14 +543,20 @@ class UserService(IUserService):
 
 class StatisticsService(IStatisticsService):
     def __init__(self, db_manager):
-        self.db = db_manager
-        
+        if db_manager is None:
+            raise ValueError("db_manager cannot be None")
+        self._db = db_manager
+    
+    @property
+    def db(self):
+        return self._db
+    
     def get_usage_statistics(self, days: int = 30) -> ServiceResult:
         try:
             if days <= 0:
                 days = 30
             
-            stats = self.db.get_usage_statistics(days)
+            stats = self._db.get_usage_statistics(days)
             return ServiceResult.success(data=stats)
         except Exception as e:
             logger.error(f"获取使用统计失败: {str(e)}", exc_info=True)
@@ -545,7 +583,7 @@ class StatisticsService(IStatisticsService):
             if duration_minutes < 0:
                 duration_minutes = 0
             
-            self.db.add_usage_history(
+            self._db.add_usage_history(
                 workstation_id, user_id, record_date, hour, duration_minutes
             )
             
@@ -560,15 +598,40 @@ class StatisticsService(IStatisticsService):
 
 class ServiceManager:
     def __init__(self, db_manager):
-        self.db = db_manager
+        if db_manager is None:
+            raise ValueError("db_manager cannot be None")
+        self._db = db_manager
         
-        self.workstation_service = WorkstationService(db_manager)
-        self.reservation_service = ReservationService(db_manager, self.workstation_service)
-        self.user_service = UserService(db_manager)
-        self.statistics_service = StatisticsService(db_manager)
+        self._workstation_service = WorkstationService(db_manager)
+        self._reservation_service = ReservationService(db_manager, self._workstation_service)
+        self._user_service = UserService(db_manager)
+        self._statistics_service = StatisticsService(db_manager)
+    
+    @property
+    def db(self):
+        return self._db
+    
+    @property
+    def workstation_service(self) -> IWorkstationService:
+        return self._workstation_service
+    
+    @property
+    def reservation_service(self) -> IReservationService:
+        return self._reservation_service
+    
+    @property
+    def user_service(self) -> IUserService:
+        return self._user_service
+    
+    @property
+    def statistics_service(self) -> IStatisticsService:
+        return self._statistics_service
     
     def refresh_all(self) -> ServiceResult:
         try:
+            GracefulDegradationManager.restore_feature('workstation_service')
+            GracefulDegradationManager.restore_feature('ai_recommendation')
+            GracefulDegradationManager.restore_feature('sensor_reading')
             return ServiceResult.success(message="服务状态已刷新")
         except Exception as e:
             logger.error(f"刷新服务失败: {str(e)}", exc_info=True)
